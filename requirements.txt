@@ -2,6 +2,7 @@ langgraph
 langgraph-checkpoint-sqlite
 langchain-core
 langchain-community
+langchain-mistralai
 mistralai==1.5.1
 python-dotenv
 pyyaml
@@ -15,3 +16,4 @@ sentence-transformers
 pypdf
 streamlit-chat
 -e .
+

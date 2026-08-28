@@ -45,8 +45,11 @@ state = graph.get_state(thread_config)
 messages = state.values.get("messages", []) if state.values else []
 
 for i, msg in enumerate(messages):
-    is_user = msg.type == "human"
-    message(msg.content, is_user=is_user, key=f"msg_{i}")
+    if msg.type == "human":
+        message(msg.content, is_user=True, key=f"msg_{i}")
+    elif msg.type == "ai" and msg.content:
+        message(msg.content, is_user=False, key=f"msg_{i}")
+
 
 if st.session_state.get("last_tools_used"):
     st.caption(f"🔧 Tools used: {', '.join(st.session_state['last_tools_used'])}")

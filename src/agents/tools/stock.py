@@ -1,6 +1,7 @@
 import yfinance as yf
 from langchain_core.tools import tool
 from src.utils.logger import get_logger
+from src.utils.runtime_config import add_tool_call
 
 logger = get_logger(__name__)
 
@@ -8,6 +9,7 @@ logger = get_logger(__name__)
 @tool
 def get_stock_price(ticker: str) -> str:
     """Get current stock price and basic info for a ticker symbol. Example: 'AAPL', 'TSLA', 'GOOGL'"""
+    add_tool_call("get_stock_price")
     logger.info(f"Stock price request for ticker: {ticker}")
 
     try:
@@ -35,3 +37,4 @@ def get_stock_price(ticker: str) -> str:
     except Exception as e:
         logger.error(f"Stock fetch error for {ticker}: {e}")
         return f"Could not fetch stock data for '{ticker}': {e}"
+

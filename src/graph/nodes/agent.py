@@ -6,24 +6,51 @@ from src.agents.tools import ALL_TOOLS
 from src.agents.tools.rag_search import get_session_id
 from src.graph.state import ChatState
 from src.memory.long_term import NAMESPACE, format_memories
-from src.memory.short_term import RECENT_WINDOW, should_summarize, summarize_messages
+from src.memory.short_term import should_summarize, summarize_messages
 from src.rag.retriever import session_has_documents
 from src.utils.config_loader import load_config
 from src.utils.llm_client import get_mistral_client
 from src.utils.logger import get_logger
-from src.utils.runtime_config import add_tool_call, get_override
+from src.utils.runtime_config import get_override
 
 logger = get_logger(__name__)
 config = load_config()
 
 client = get_mistral_client()
 
-TOOL_MAP = {t.name: t for t in ALL_TOOLS}
-
 
 def _to_mistral_format(messages: list) -> list:
-    role_map = {"human": "user", "ai": "assistant", "system": "system"}
-    return [{"role": role_map.get(msg.type, "user"), "content": msg.content} for msg in messages]
+    formatted = []
+    for msg in messages:
+        if msg.type == "human":
+            formatted.append({"role": "user", "content": msg.content})
+        elif msg.type == "ai":
+            item = {"role": "assistant", "content": msg.content or ""}
+            if hasattr(msg, "tool_calls") and msg.tool_calls:
+                item["tool_calls"] = [
+                    {
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {
+                            "name": tc["name"],
+                            "arguments": json.dumps(tc.get("args", {})) if isinstance(tc.get("args"), dict) else str(tc.get("args", "{}")),
+                        },
+                    }
+                    for tc in msg.tool_calls
+                ]
+            formatted.append(item)
+        elif msg.type == "tool":
+            formatted.append({
+                "role": "tool",
+                "name": getattr(msg, "name", ""),
+                "content": str(msg.content),
+                "tool_call_id": getattr(msg, "tool_call_id", ""),
+            })
+        elif msg.type == "system":
+            formatted.append({"role": "system", "content": msg.content})
+        else:
+            formatted.append({"role": "user", "content": str(msg.content)})
+    return formatted
 
 
 def _get_mistral_tools() -> list:
@@ -44,8 +71,6 @@ def _get_mistral_tools() -> list:
 
 MISTRAL_TOOLS = _get_mistral_tools()
 
-MAX_TOOL_ITERATIONS = 10
-
 
 def _build_system_message() -> dict | None:
     session_id = get_session_id()
@@ -53,28 +78,31 @@ def _build_system_message() -> dict | None:
         return {
             "role": "system",
             "content": (
-                "The user has uploaded documents. When answering questions about their content, "
-                "always use the rag_search tool to find relevant information before responding."
+                "The user has uploaded documents for this session. "
+                "When answering questions about their content, always use the rag_search tool to find relevant information."
             ),
         }
     return None
 
 
 def agent_node(state: ChatState, store: BaseStore) -> dict:
-    logger.info("Agent node activated")
+    """ReAct Agent reasoning node: analyzes context and either calls a tool or generates a final answer."""
+    logger.info("Agent ReAct node activated")
     all_messages = state["messages"]
     existing_summary = state.get("summary", "")
     last_summarized_count = state.get("last_summarized_count", 0)
 
+    # Dynamic settings
     threshold = get_override("summary_threshold", config.get("memory", {}).get("summary_threshold", 10))
+    window_size = get_override("window_size", config.get("memory", {}).get("window_size", 6))
 
     new_summary = existing_summary
     new_last_summarized_count = last_summarized_count
     message_count = len(all_messages)
 
-    # Check if summarization should trigger by passing message_count (an integer)
+    # Short-term summary check
     if should_summarize(message_count, threshold, existing_summary, last_summarized_count):
-        target_cutoff = message_count - RECENT_WINDOW
+        target_cutoff = max(0, message_count - window_size)
         new_unsummarized_messages = all_messages[last_summarized_count:target_cutoff]
 
         if new_unsummarized_messages:
@@ -82,97 +110,71 @@ def agent_node(state: ChatState, store: BaseStore) -> dict:
             new_last_summarized_count = target_cutoff
             logger.info(f"Updated summarized cutoff index to {new_last_summarized_count}")
 
-    # Build LLM context: summary (if any) + 4 recent messages verbatim
-    recent = _to_mistral_format(all_messages[-RECENT_WINDOW:])
+    # Build prompt messages: System + Summary + Long-term facts + RAG + Recent history
+    system_messages = [
+        {
+            "role": "system",
+            "content": (
+                "You are an intelligent ReAct AI Assistant capable of multi-step reasoning and tool execution. "
+                "When external information, real-time web search, math calculation, stock price, or document retrieval is needed, "
+                "invoke the appropriate tool. Once tool results are observed, synthesize a helpful, direct response."
+            ),
+        }
+    ]
+
     if new_summary:
-        messages = [{"role": "system", "content": f"Summary of earlier conversation:\n{new_summary}"}] + recent
-    else:
-        messages = recent
+        system_messages.append({"role": "system", "content": f"Summary of earlier conversation:\n{new_summary}"})
 
-    # Build system messages: long-term memory + RAG
-    system_messages = []
-
-    memory_items = store.search(NAMESPACE)
+    # Long-term memory profile
+    memory_items = store.search(NAMESPACE) if store else []
     memory_text = format_memories(memory_items)
     if memory_text:
         system_messages.append({"role": "system", "content": memory_text})
-        logger.info("Long-term memory injected")
+        logger.info("Long-term memory injected into ReAct agent")
 
+    # RAG status
     rag_msg = _build_system_message()
     if rag_msg:
         system_messages.append(rag_msg)
-        logger.info("RAG system prompt injected")
+        logger.info("RAG system prompt injected into ReAct agent")
 
-    if system_messages:
-        messages = system_messages + messages
+    recent = _to_mistral_format(all_messages[-window_size:] if len(all_messages) > window_size else all_messages)
+    messages = system_messages + recent
 
     model_name = get_override("model_name", config["model"]["name"])
     temperature = get_override("temperature", config["model"]["temperature"])
     max_tokens = get_override("max_tokens", config["model"]["max_tokens"])
-    logger.info(f"LLM call | model={model_name} temp={temperature} max_tokens={max_tokens}")
+    logger.info(f"ReAct LLM call | model={model_name} temp={temperature} max_tokens={max_tokens}")
 
-    for iteration in range(MAX_TOOL_ITERATIONS):
-        response = client.chat.complete(
-            model=model_name,
-            messages=messages,
-            tools=MISTRAL_TOOLS,
-            temperature=temperature,
-            max_tokens=max_tokens,
-        )
-
-        msg = response.choices[0].message
-
-        # No tool call — final answer
-        if not msg.tool_calls:
-            logger.info("Agent final response ready")
-            return {
-                "messages": [AIMessage(content=msg.content)],
-                "summary": new_summary,
-                "last_summarized_count": new_last_summarized_count,
-            }
-
-        # Add assistant message with tool calls to history
-        messages.append({
-            "role": "assistant",
-            "content": msg.content or "",
-            "tool_calls": [
-                {
-                    "id": tc.id,
-                    "type": "function",
-                    "function": {
-                        "name": tc.function.name,
-                        "arguments": tc.function.arguments,
-                    },
-                }
-                for tc in msg.tool_calls
-            ],
-        })
-
-        # Execute each tool and add result to history
-        for tc in msg.tool_calls:
-            tool_name = tc.function.name
-            tool_args = json.loads(tc.function.arguments)
-            logger.info(f"Calling tool: {tool_name} | args: {tool_args} | iter: {iteration + 1}")
-
-            tool_fn = TOOL_MAP.get(tool_name)
-            tool_result = tool_fn.invoke(tool_args) if tool_fn else f"Tool '{tool_name}' not found."
-            add_tool_call(tool_name)
-            logger.info(f"Tool result received: {tool_name}")
-
-            messages.append({
-                "role": "tool",
-                "name": tool_name,
-                "content": str(tool_result),
-                "tool_call_id": tc.id,
-            })
-
-    logger.warning(f"Tool loop hit max iterations ({MAX_TOOL_ITERATIONS}) without final answer")
-    fallback = (
-        f"I wasn't able to complete this request after {MAX_TOOL_ITERATIONS} tool calls. "
-        "Could you rephrase or simplify the question?"
+    response = client.chat.complete(
+        model=model_name,
+        messages=messages,
+        tools=MISTRAL_TOOLS,
+        temperature=temperature,
+        max_tokens=max_tokens,
     )
+
+    msg = response.choices[0].message
+
+    # Format tool calls into AIMessage if requested
+    if msg.tool_calls:
+        tool_calls = []
+        for tc in msg.tool_calls:
+            try:
+                args = json.loads(tc.function.arguments)
+            except Exception:
+                args = {}
+            tool_calls.append({"name": tc.function.name, "args": args, "id": tc.id})
+
+        logger.info(f"Agent requested tool calls: {[tc['name'] for tc in tool_calls]}")
+        ai_message = AIMessage(content=msg.content or "", tool_calls=tool_calls)
+    else:
+        logger.info("Agent produced final answer (no tool calls)")
+        ai_message = AIMessage(content=msg.content or "")
+
     return {
-        "messages": [AIMessage(content=fallback)],
+        "messages": [ai_message],
         "summary": new_summary,
         "last_summarized_count": new_last_summarized_count,
     }
+
