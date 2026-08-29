@@ -6,7 +6,7 @@ from src.agents.tools import ALL_TOOLS
 from src.agents.tools.rag_search import get_session_id
 from src.graph.state import ChatState
 from src.memory.long_term import NAMESPACE, format_memories
-from src.memory.short_term import should_summarize, summarize_messages
+from src.memory.short_term import WINDOW_SIZE, should_summarize, summarize_messages
 from src.rag.retriever import session_has_documents
 from src.utils.config_loader import load_config
 from src.utils.llm_client import get_mistral_client
@@ -50,6 +50,11 @@ def _to_mistral_format(messages: list) -> list:
             formatted.append({"role": "system", "content": msg.content})
         else:
             formatted.append({"role": "user", "content": str(msg.content)})
+
+    # Strip any leading orphan tool messages that lost their parent assistant message due to window slicing
+    while formatted and formatted[0].get("role") == "tool":
+        formatted.pop(0)
+
     return formatted
 
 
@@ -94,7 +99,6 @@ def agent_node(state: ChatState, store: BaseStore) -> dict:
 
     # Dynamic settings
     threshold = get_override("summary_threshold", config.get("memory", {}).get("summary_threshold", 10))
-    window_size = get_override("window_size", config.get("memory", {}).get("window_size", 6))
 
     new_summary = existing_summary
     new_last_summarized_count = last_summarized_count
@@ -102,7 +106,7 @@ def agent_node(state: ChatState, store: BaseStore) -> dict:
 
     # Short-term summary check
     if should_summarize(message_count, threshold, existing_summary, last_summarized_count):
-        target_cutoff = max(0, message_count - window_size)
+        target_cutoff = max(0, message_count - WINDOW_SIZE)
         new_unsummarized_messages = all_messages[last_summarized_count:target_cutoff]
 
         if new_unsummarized_messages:
@@ -110,36 +114,37 @@ def agent_node(state: ChatState, store: BaseStore) -> dict:
             new_last_summarized_count = target_cutoff
             logger.info(f"Updated summarized cutoff index to {new_last_summarized_count}")
 
-    # Build prompt messages: System + Summary + Long-term facts + RAG + Recent history
-    system_messages = [
-        {
-            "role": "system",
-            "content": (
-                "You are an intelligent ReAct AI Assistant capable of multi-step reasoning and tool execution. "
-                "When external information, real-time web search, math calculation, stock price, or document retrieval is needed, "
-                "invoke the appropriate tool. Once tool results are observed, synthesize a helpful, direct response."
-            ),
-        }
+    # Build Unified System Prompt
+    system_sections = [
+        (
+            "You are an intelligent ReAct AI Assistant capable of multi-step reasoning and tool execution. "
+            "When external information, real-time web search, math calculation, stock price, or document retrieval is needed, "
+            "invoke the appropriate tool. Once tool results are observed, synthesize a helpful, direct response."
+        )
     ]
 
     if new_summary:
-        system_messages.append({"role": "system", "content": f"Summary of earlier conversation:\n{new_summary}"})
+        system_sections.append(f"CONVERSATION SUMMARY SO FAR:\n{new_summary}")
 
     # Long-term memory profile
     memory_items = store.search(NAMESPACE) if store else []
     memory_text = format_memories(memory_items)
     if memory_text:
-        system_messages.append({"role": "system", "content": memory_text})
+        system_sections.append(memory_text)
         logger.info("Long-term memory injected into ReAct agent")
 
     # RAG status
     rag_msg = _build_system_message()
     if rag_msg:
-        system_messages.append(rag_msg)
+        system_sections.append(rag_msg["content"])
         logger.info("RAG system prompt injected into ReAct agent")
 
-    recent = _to_mistral_format(all_messages[-window_size:] if len(all_messages) > window_size else all_messages)
-    messages = system_messages + recent
+    unified_system_prompt = "\n\n".join(system_sections)
+
+    # Recent sliding window of messages
+    recent = _to_mistral_format(all_messages[-WINDOW_SIZE:] if len(all_messages) > WINDOW_SIZE else all_messages)
+    messages = [{"role": "system", "content": unified_system_prompt}] + recent
+
 
     model_name = get_override("model_name", config["model"]["name"])
     temperature = get_override("temperature", config["model"]["temperature"])

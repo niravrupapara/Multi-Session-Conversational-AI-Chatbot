@@ -17,6 +17,7 @@ def render_sidebar() -> None:
         # New chat button
         if st.button("+ New Chat", use_container_width=True):
             st.session_state.session_id = generate_session_id()
+            st.session_state.pop("last_tools_used", None)
             logger.info("New chat started from sidebar")
             st.rerun()
 
@@ -37,6 +38,7 @@ def render_sidebar() -> None:
                 label = f"**{session.title}**" if is_active else session.title
                 if st.button(label, key=f"load_{session.session_id}", use_container_width=True):
                     st.session_state.session_id = session.session_id
+                    st.session_state.pop("last_tools_used", None)
                     logger.info(f"Session loaded: {session.session_id}")
                     st.rerun()
 
@@ -47,6 +49,8 @@ def render_sidebar() -> None:
                     # If deleted session was active, start a new one
                     if is_active:
                         st.session_state.session_id = generate_session_id()
+                        st.session_state.pop("last_tools_used", None)
                     st.rerun()
+
 
     render_file_upload(st.session_state.session_id)

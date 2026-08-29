@@ -45,15 +45,6 @@ st.divider()
 # --- Memory Settings ---
 st.subheader("Memory")
 
-window_size = st.slider(
-    "Window Size",
-    min_value=4, max_value=20,
-    value=get_override("window_size", config["memory"]["window_size"]),
-    step=1,
-    help="Number of recent messages sent to the LLM",
-)
-set_override("window_size", window_size)
-
 summary_threshold = st.slider(
     "Summary Threshold",
     min_value=10, max_value=50,
@@ -77,4 +68,5 @@ top_k = st.slider(
 )
 set_override("top_k", top_k)
 
-logger.info(f"Settings page rendered | model={model} temp={temperature} tokens={max_tokens} window={window_size} threshold={summary_threshold} top_k={top_k}")
+logger.info(f"Settings page rendered | model={model} temp={temperature} tokens={max_tokens} threshold={summary_threshold} top_k={top_k}")
+

@@ -26,7 +26,8 @@ def update_session_title(session_id: str, title: str) -> None:
     # Called after first user message to set a meaningful title
     short_title = title[:40] + "..." if len(title) > 40 else title
     sessions_repo.update_title(session_id, short_title)
-    logger.info(f"Session title updated: {session_id} → '{short_title}'")
+    logger.info(f"Session title updated: {session_id} -> '{short_title}'")
+
 
 
 def generate_title(user_message: str) -> str:

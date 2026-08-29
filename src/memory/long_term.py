@@ -47,12 +47,13 @@ class SqliteStore(BaseStore):
     def _put(self, namespace: tuple, key: str, value: dict):
         ns = ".".join(namespace)
         memory_repo.upsert(ns, key, json.dumps(value), datetime.now().isoformat())
-        logger.info(f"Memory saved → {ns}/{key}")
+        logger.info(f"Memory saved -> {ns}/{key}")
 
     def _search(self, namespace_prefix: tuple) -> list[SearchItem]:
         ns = ".".join(namespace_prefix)
         rows = memory_repo.search_by_prefix(ns)
-        logger.info(f"Memory search → {ns} | found {len(rows)}")
+        logger.info(f"Memory search -> {ns} | found {len(rows)}")
+
         return [
             SearchItem(
                 value=json.loads(r["value"]),

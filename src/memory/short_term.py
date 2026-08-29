@@ -1,69 +1,95 @@
+from langchain_core.messages import BaseMessage
 from src.utils.config_loader import load_config
 from src.utils.llm_client import get_mistral_client
 from src.utils.logger import get_logger
+from src.utils.runtime_config import get_override
 
 logger = get_logger(__name__)
 config = load_config()
 client = get_mistral_client()
 
-RECENT_WINDOW = 4
+# Industry-standard optimal sliding window (3 complete conversational turns)
+WINDOW_SIZE = 6
+
+
+def filter_conversational_messages(messages: list[BaseMessage]) -> list[tuple[str, str]]:
+    """Extracts only human and assistant conversational text, ignoring raw tool JSON payloads."""
+    clean_turns = []
+    for m in messages:
+        if m.type == "human" and m.content:
+            clean_turns.append(("USER", str(m.content).strip()))
+        elif m.type == "ai" and m.content and not getattr(m, "tool_calls", None):
+            clean_turns.append(("ASSISTANT", str(m.content).strip()))
+    return clean_turns
 
 
 def should_summarize(
-    message_count: int,
+    total_message_count: int,
     threshold: int = 10,
     existing_summary: str = "",
     last_summarized_count: int = 0,
 ) -> bool:
-    """
-    Checks if conversation summarization should trigger based on message_count (an integer).
+    """Checks if unsummarized messages outside the sliding window have reached threshold."""
+    unsummarized_count = (total_message_count - WINDOW_SIZE) - last_summarized_count
 
-    - First summary: Triggers when message_count >= threshold (e.g. 10 messages).
-    - Subsequent summaries: Triggers when new unsummarized messages outside recent window >= threshold (e.g. 10 messages).
-    """
-    # First-time summarization trigger
     if not existing_summary:
-        if message_count >= threshold:
-            logger.info(f"📊 First-time summary triggered: {message_count} messages reached threshold ({threshold})")
-            return True
-        return False
+        should_run = total_message_count >= threshold
+        if should_run:
+            logger.info(f"📊 First summary triggered: {total_message_count} messages >= threshold ({threshold})")
+        return should_run
 
-    # Subsequent incremental batch trigger
-    unsummarized_count = (message_count - RECENT_WINDOW) - last_summarized_count
-    if unsummarized_count >= threshold:
-        logger.info(
-            f"📊 Subsequent summary triggered: {unsummarized_count} new unsummarized messages accumulated "
-            f"(threshold: {threshold}, last summarized count: {last_summarized_count})"
+    should_run = unsummarized_count >= threshold
+    if should_run:
+        logger.info(f"📊 Incremental summary triggered: {unsummarized_count} unsummarized messages >= threshold ({threshold})")
+    return should_run
+
+
+STRUCTURED_SUMMARY_PROMPT = """You are a concise conversation summarizer.
+Update the conversation summary by incorporating the new messages below.
+
+Rules:
+- Keep the summary under 150 words.
+- Retain key facts, user constraints, preferences, and important context.
+- Ignore polite filler (greetings, 'thank you', etc.).
+
+Previous Summary:
+{existing_summary}
+
+New Messages to Incorporate:
+{new_messages_text}
+
+Updated Summary:"""
+
+
+def summarize_messages(new_messages: list[BaseMessage], existing_summary: str = "") -> str:
+    """Generates a clean, fact-dense summary with low temperature and token limits."""
+    clean_turns = filter_conversational_messages(new_messages)
+    if not clean_turns:
+        logger.info("No conversational turns to summarize.")
+        return existing_summary
+
+    formatted_text = "\n".join(f"{role}: {text}" for role, text in clean_turns)
+    prior_summary = existing_summary.strip() if existing_summary else "None (New conversation)."
+
+    prompt = STRUCTURED_SUMMARY_PROMPT.format(
+        existing_summary=prior_summary,
+        new_messages_text=formatted_text,
+    )
+
+    model_name = get_override("model_name", config.get("model", {}).get("name", "mistral-small-latest"))
+    logger.info(f"💬 Generating LLM summary ({len(clean_turns)} turns) using {model_name}...")
+
+    try:
+        response = client.chat.complete(
+            model=model_name,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.1,  # Strict factual consistency
+            max_tokens=300,   # Token-budget capped
         )
-        return True
-    return False
+        summary = response.choices[0].message.content.strip()
+        logger.info(f"✅ Summary generated successfully ({len(summary)} chars)")
+        return summary
+    except Exception as e:
+        logger.error(f"Failed to generate summary: {e}")
+        return existing_summary
 
-
-def summarize_messages(new_unsummarized_messages: list, existing_summary: str = "") -> str:
-    """
-    Combines existing summary with ONLY newly accumulated unsummarized messages.
-    """
-    text = "\n".join(
-        f"{m.type.upper()}: {m.content}"
-        for m in new_unsummarized_messages
-        if hasattr(m, "content") and m.content
-    )
-
-    prior_context = f"Previous summary:\n{existing_summary}\n\n" if existing_summary else ""
-
-    prompt = (
-        f"{prior_context}"
-        f"Incorporate the following new conversation messages into a concise updated summary. "
-        f"Preserve key facts, user preferences, and context:\n\n{text}"
-    )
-
-    logger.info(f"💬 Generating LLM summary for {len(new_unsummarized_messages)} new messages...")
-
-    response = client.chat.complete(
-        model=config['model']['name'],
-        messages=[{"role": "user", "content": prompt}],
-    )
-
-    summary = response.choices[0].message.content.strip()
-    logger.info(f"✅ Summary generated successfully ({len(summary)} chars)")
-    return summary

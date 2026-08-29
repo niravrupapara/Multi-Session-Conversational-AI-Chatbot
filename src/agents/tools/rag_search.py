@@ -1,7 +1,6 @@
 from langchain_core.tools import tool
 from src.rag.retriever import retrieve
 from src.utils.logger import get_logger
-from src.utils.runtime_config import add_tool_call
 
 logger = get_logger(__name__)
 
@@ -21,9 +20,9 @@ def get_session_id() -> str:
 @tool
 def rag_search(query: str) -> str:
     """Search the uploaded documents for information relevant to the query."""
-    add_tool_call("rag_search")
     if not _session_id:
         return "No session active. Cannot search documents."
+
 
     logger.info(f"RAG search: {query}")
     context = retrieve(query, _session_id)

@@ -8,7 +8,7 @@ from src.db.schema import init_schema
 from src.graph.builder import build_graph
 from src.services.session_service import generate_session_id, update_session_title, generate_title
 from src.utils.logger import get_logger
-from src.utils.runtime_config import reset_tool_calls, get_tool_calls
+from src.utils.runtime_config import reset_tool_calls, get_tool_calls, format_tool_badges
 from ui.components.sidebar import render_sidebar
 
 logger = get_logger(__name__)
@@ -24,16 +24,6 @@ if "session_id" not in st.session_state:
     st.session_state.session_id = generate_session_id()
 
 render_sidebar()
-
-# # Deferred title generation — runs after first response is shown
-# if st.session_state.get("needs_title"):
-#     session_id = st.session_state.session_id
-#     first_msg = st.session_state.pop("first_message", "")
-#     logger.info(f"Generating title for session: {session_id}")
-#     title = generate_title(first_msg)
-#     update_session_title(session_id, title)
-#     st.session_state.needs_title = False
-#     st.rerun()
 
 st.title("Chatbot")
 
@@ -52,7 +42,8 @@ for i, msg in enumerate(messages):
 
 
 if st.session_state.get("last_tools_used"):
-    st.caption(f"🔧 Tools used: {', '.join(st.session_state['last_tools_used'])}")
+    badges_text = " · ".join(st.session_state["last_tools_used"])
+    st.caption(f"🔧 **Tools used:** {badges_text}")
 
 user_input = st.chat_input("Type your message...")
 if user_input:
@@ -60,27 +51,26 @@ if user_input:
 
     message(user_input, is_user=True, key="user_input_current")
 
-
     with st.spinner("Thinking..."):
         reset_tool_calls()
         graph.invoke(
             {"messages": [{"role": "user", "content": user_input}]},
             config=thread_config
         )
-        tools_used = get_tool_calls()
+        raw_tools = get_tool_calls()
+        formatted_badges = format_tool_badges(raw_tools)
 
-        #Single-pass fast title generation on first message
-
+        # Single-pass fast title generation on first message
         if is_first_message:
             logger.info(f"First message detected - generating fast title for session: {st.session_state.session_id}")
             title = generate_title(user_input)
             update_session_title(st.session_state.session_id, title)
 
-
-    if tools_used:
-        st.session_state["last_tools_used"] = tools_used
-        logger.info(f"Tools used this turn: {tools_used}")
+    if formatted_badges:
+        st.session_state["last_tools_used"] = formatted_badges
+        logger.info(f"Formatted tools used this turn: {formatted_badges}")
     else:
         st.session_state.pop("last_tools_used", None)
 
     st.rerun()
+
